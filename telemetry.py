@@ -8,6 +8,7 @@ about tokens using their actual NAME and TICKER, grounded in verifiable data.
 """
 
 import asyncio
+import html
 import json
 import logging
 import re
@@ -357,11 +358,12 @@ def format_single_agent_token_context(dossier: Dict[str, Any], user_query: str) 
 
 def format_telegram_token_card(dossier: Dict[str, Any], action: str = "BUY", amount_sol: float = 0.25) -> str:
     """Formats an attractive Telegram HTML briefing card displaying the live token data."""
-    name = dossier.get("name", "Unknown Token")
-    symbol = dossier.get("symbol", "TOKEN")
-    mint = dossier.get("mint", "")
-    dex = dossier.get("dex", "Solana")
-    age = dossier.get("age_str", "Unknown")
+    name = html.escape(str(dossier.get("name", "Unknown Token")))
+    symbol = html.escape(str(dossier.get("symbol", "TOKEN")))
+    mint = str(dossier.get("mint", ""))
+    safe_mint = html.escape(mint)
+    dex = html.escape(str(dossier.get("dex", "Solana")))
+    age = html.escape(str(dossier.get("age_str", "Unknown")))
     price = dossier.get("price_usd", 0.0)
     mcap = dossier.get("market_cap_usd", 0.0)
     liq = dossier.get("liquidity_usd", 0.0)
@@ -376,11 +378,15 @@ def format_telegram_token_card(dossier: Dict[str, Any], action: str = "BUY", amo
     score = dossier.get("rugcheck_score", 0)
     mint_auth = "Revoked 🟢" if "REVOKED" in str(dossier.get("mint_authority", "")) else "Active ⚠️"
     freeze_auth = "Revoked 🟢" if "REVOKED" in str(dossier.get("freeze_authority", "")) else "Active ⚠️"
-    pair_url = dossier.get("pair_url") or f"https://dexscreener.com/solana/{mint}"
+    raw_pair_url = str(dossier.get("pair_url") or "")
+    if not raw_pair_url.startswith(("https://", "http://")):
+        raw_pair_url = f"https://dexscreener.com/solana/{mint}"
+    pair_url = html.escape(raw_pair_url, quote=True)
 
     c5m_badge = f"{c5m:+.1f}%" + (" 🟢" if c5m >= 0 else " 🔴")
     c1h_badge = f"{c1h:+.1f}%" + (" 🟢" if c1h >= 0 else " 🔴")
     c24h_badge = f"{c24h:+.1f}%" + (" 🟢" if c24h >= 0 else " 🔴")
+    mint_short = f"{safe_mint[:6]}...{safe_mint[-4:]}" if len(safe_mint) >= 10 else safe_mint
 
     return (
         f"🪙 <b>TOKEN DOSSIER: {name} (${symbol})</b>\n"
@@ -393,7 +399,7 @@ def format_telegram_token_card(dossier: Dict[str, Any], action: str = "BUY", amo
         f"👥 <b>24h Txns:</b> <code>{buys:,} buys / {sells:,} sells</code>\n"
         f"🛡️ <b>Mint:</b> <code>{mint_auth}</code> | <b>Freeze:</b> <code>{freeze_auth}</code>\n"
         f"🐋 <b>Holders:</b> Top 1 (Dev): <code>{top1:.1f}%</code> | Top 10: <code>{top10:.1f}%</code>\n"
-        f"🎯 <b>Target Allocation:</b> <code>{action} {amount_sol:.2f} SOL</code>\n"
+        f"🎯 <b>Target Allocation:</b> <code>{html.escape(str(action))} {amount_sol:.2f} SOL</code>\n"
         f"───────────────────────────────\n"
-        f"🔗 <a href='{pair_url}'>View on DexScreener</a> | <code>{mint[:6]}...{mint[-4:]}</code>"
+        f"🔗 <a href='{pair_url}'>View on DexScreener</a> | <code>{mint_short}</code>"
     )

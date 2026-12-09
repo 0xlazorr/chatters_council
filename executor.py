@@ -89,7 +89,8 @@ class SignalExtractor:
                 amount = config.DEFAULT_TRADE_AMOUNT_SOL
         elif action == "SELL":
             pct_match = re.search(r"(\d{1,3})\s*%", combined)
-            amount = float(pct_match.group(1)) if pct_match else 100.0
+            raw_pct = float(pct_match.group(1)) if pct_match else 100.0
+            amount = max(1.0, min(100.0, raw_pct))
 
         # 4. Extract Symbol / Ticker (e.g. $BONK, $WIF)
         sym_match = re.search(r"\$([A-Za-z0-9]{2,10})\b", combined)
@@ -193,9 +194,10 @@ class MSnifferExecutor:
                     raw_response=wallet_info,
                 )
 
+        approval_pct = (yes_count / total_votes * 100.0) if total_votes > 0 else 0.0
         reason = (
             f"Council Consensus PASSED ({yes_count}/{total_votes} YES, "
-            f"{(yes_count/total_votes*100):.0f}% approval). Prompt: {prompt[:120]}"
+            f"{approval_pct:.0f}% approval). Prompt: {prompt[:120]}"
         )
 
         dispatch_mode = config.MSNIFFER_DISPATCH_MODE.lower()
@@ -389,10 +391,10 @@ def format_execution_announcement(result: ExecutionResult) -> str:
     ]
 
     if result.tx_hash:
-        solscan_url = f"https://solscan.io/tx/{result.tx_hash}"
+        solscan_url = f"https://solscan.io/tx/{html.escape(result.tx_hash, quote=True)}"
         lines.append(f"🔗 <a href='{solscan_url}'>View Solana Transaction</a>")
     elif result.mint:
-        dex_url = f"https://dexscreener.com/solana/{result.mint}"
+        dex_url = f"https://dexscreener.com/solana/{html.escape(result.mint, quote=True)}"
         lines.append(f"📊 <a href='{dex_url}'>View DexScreener Chart</a>")
 
     lines.append("───────────────────────────────")

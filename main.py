@@ -9,13 +9,15 @@ Orchestrates:
 """
 
 import asyncio
+from enum import Enum
 import html
 import logging
+import math
 import os
 import sys
 import time
 import socket
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 # Prefer IPv4 for Telegram API to bypass IPv6 routing timeouts on Linux
 _orig_getaddrinfo = socket.getaddrinfo
@@ -74,9 +76,82 @@ logger = logging.getLogger("multi_agent_council.main")
 # Global Council Orchestrator instance
 council: Optional[CouncilOrchestrator] = None
 
-# Active operation state lock
-is_busy: bool = False
-active_task_name: str = ""
+
+class CouncilSessionState(str, Enum):
+    """Explicit lifecycle states for an active Council deliberation/execution session."""
+    IDLE = "IDLE"
+    PREPARING = "PREPARING"
+    RUNNING = "RUNNING"
+    CANCELLING = "CANCELLING"
+
+
+SESSION_TRANSITIONS: Dict[CouncilSessionState, Set[CouncilSessionState]] = {
+    CouncilSessionState.IDLE: {CouncilSessionState.PREPARING},
+    CouncilSessionState.PREPARING: {CouncilSessionState.RUNNING, CouncilSessionState.CANCELLING, CouncilSessionState.IDLE},
+    CouncilSessionState.RUNNING: {CouncilSessionState.CANCELLING, CouncilSessionState.IDLE},
+    CouncilSessionState.CANCELLING: {CouncilSessionState.IDLE},
+}
+
+
+class CouncilSessionFSM:
+    """Explicit, lock-protected FSM coordinating single-flight council sessions."""
+
+    def __init__(self):
+        self.state: CouncilSessionState = CouncilSessionState.IDLE
+        self.active_task_name: str = ""
+        self._state_lock: Optional[asyncio.Lock] = None
+
+    def _get_lock(self) -> asyncio.Lock:
+        if self._state_lock is None:
+            self._state_lock = asyncio.Lock()
+        return self._state_lock
+
+    @property
+    def is_busy(self) -> bool:
+        return self.state != CouncilSessionState.IDLE
+
+    def transition_to(self, target: Union[CouncilSessionState, str]) -> None:
+        new_state = CouncilSessionState(target)
+        if new_state == self.state:
+            return
+        allowed = SESSION_TRANSITIONS.get(self.state, set())
+        if new_state not in allowed:
+            raise ValueError(f"Illegal CouncilSessionFSM transition: {self.state.value} -> {new_state.value}")
+        self.state = new_state
+
+    async def try_acquire(self, task_name: str) -> Tuple[bool, str]:
+        async with self._get_lock():
+            if self.state != CouncilSessionState.IDLE:
+                return False, self.active_task_name
+            self.transition_to(CouncilSessionState.PREPARING)
+            self.active_task_name = task_name
+            return True, ""
+
+    async def mark_running(self, task_name: str) -> None:
+        async with self._get_lock():
+            self.active_task_name = task_name
+            if self.state == CouncilSessionState.PREPARING:
+                self.transition_to(CouncilSessionState.RUNNING)
+
+    async def cancel(self) -> Tuple[bool, str]:
+        async with self._get_lock():
+            if self.state == CouncilSessionState.IDLE:
+                return False, ""
+            old_task = self.active_task_name
+            if self.state in (CouncilSessionState.PREPARING, CouncilSessionState.RUNNING):
+                self.transition_to(CouncilSessionState.CANCELLING)
+            self.transition_to(CouncilSessionState.IDLE)
+            self.active_task_name = ""
+            return True, old_task
+
+    async def release(self) -> None:
+        async with self._get_lock():
+            if self.state != CouncilSessionState.IDLE:
+                self.transition_to(CouncilSessionState.IDLE)
+            self.active_task_name = ""
+
+
+session_fsm = CouncilSessionFSM()
 
 CRYPTO_KEYWORDS = {
     "sol", "solana", "crypto", "token", "coin", "ca", "mint", "contract", "pump", "pump.fun",
@@ -120,6 +195,7 @@ async def sync_bot_display_names(agents: List[config.AgentConfig]) -> dict:
         if not agent.token:
             continue
 
+        bot = None
         try:
             req = HTTPXRequest(connect_timeout=30.0, read_timeout=60.0)
             bot = Bot(token=agent.token, request=req)
@@ -160,6 +236,12 @@ async def sync_bot_display_names(agents: List[config.AgentConfig]) -> dict:
         except Exception as e:
             logger.error(f"[{agent.name}] Failed to verify bot token: {e}")
             results[agent.name] = {"status": "error", "error": str(e)}
+        finally:
+            if bot is not None:
+                try:
+                    await bot.shutdown()
+                except Exception:
+                    pass
 
     logger.info("=" * 65)
     return results
@@ -208,6 +290,7 @@ async def safe_send_message(
     text: str,
     parse_mode=ParseMode.HTML,
     disable_web_page_preview: bool = False,
+    reply_to_id: Optional[int] = None,
 ) -> bool:
     """Sends a message safely with fallback to plain text if HTML/Markdown parsing fails or timeout occurs."""
     if not bot or not chat_id or not text:
@@ -220,6 +303,7 @@ async def safe_send_message(
                 text=text,
                 parse_mode=parse_mode,
                 disable_web_page_preview=disable_web_page_preview,
+                reply_to_message_id=reply_to_id if attempt == 0 else None,
             )
             return True
         except BadRequest as e:
@@ -454,7 +538,7 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "───────────────────────────────",
         f"🤖 <b>Council Agents:</b> <code>5/5 Active</code>",
         f"🎭 <b>Current Mood:</b> <code>{council.current_mood.upper() if council else 'ANALYTICAL'}</code>",
-        f"🧠 <b>LLM Backend:</b> <code>{backend_desc}</code>",
+        f"🧠 <b>LLM Backend:</b> <code>{html.escape(str(backend_desc))}</code>",
         f"🤖 <b>Autopilot Loop:</b> <code>{'RUNNING 🟢' if autopilot.is_running else 'STOPPED ⚪'}</code>",
         f"📈 <b>Active Positions:</b> <code>{len(open_pos)} open</code> (Use /positions)",
         f"🏦 <b>USDT Profit Vault:</b> <code>${profit_vault.total_usdt_harvested:.2f} USDT</code> (Use /vault)",
@@ -512,7 +596,7 @@ async def wallet_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "💳 <b>COUNCIL TRADING WALLET STATUS</b>",
         "───────────────────────────────",
         f"🐕 <b>Market Sniffer:</b> {status_icon}",
-        f"🔑 <b>Public Key:</b> <code>{pubkey}</code>",
+        f"🔑 <b>Public Key:</b> <code>{html.escape(str(pubkey))}</code>",
         f"💰 <b>SOL Balance:</b> <code>{sol_bal:.4f} SOL</code>",
         f"🎯 <b>Default Buy Size:</b> <code>{config.DEFAULT_TRADE_AMOUNT_SOL:.2f} SOL</code>",
         f"🛡️ <b>Default Exit Mode:</b> <code>{config.DEFAULT_EXIT_STRATEGY}</code>",
@@ -923,7 +1007,23 @@ async def sell_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     mint = args[0].strip()
-    pct = float(args[1]) if len(args) > 1 else 100.0
+    if len(args) > 1:
+        try:
+            pct = float(args[1].strip().replace("%", ""))
+            if not math.isfinite(pct) or pct <= 0 or pct > 100.0:
+                await update.message.reply_text(
+                    "⚠️ Sell percentage must be between <code>1</code> and <code>100</code>.",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+        except ValueError:
+            await update.message.reply_text(
+                "⚠️ Invalid sell percentage. Usage: <code>/sell &lt;Solana CA&gt; [1-100]</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+    else:
+        pct = 100.0
 
     # Hard safety check: never sell USDT
     if mint == config.USDT_SOLANA_MINT:
@@ -1015,7 +1115,7 @@ async def autopilot_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         sec = autopilot.parse_duration_string(time_str)
         if not sec:
             await update.message.reply_text(
-                f"⚠️ Unrecognized time duration '{time_str}'.\n"
+                f"⚠️ Unrecognized time duration '{html.escape(time_str)}'.\n"
                 f"Examples: <code>1m</code>, <code>15m</code>, <code>30m</code>, <code>1h</code>, <code>6h</code>, <code>24h</code>, <code>1w</code>",
                 parse_mode=ParseMode.HTML,
             )
@@ -1089,7 +1189,6 @@ async def setnames_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Cancels active operation or autopilot if running."""
-    global is_busy, active_task_name
     auth, reason = is_authorized_admin(update)
     if not auth:
         await update.message.reply_text(f"⛔ {reason}")
@@ -1100,10 +1199,8 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ap_msg = await autopilot.stop()
         msgs.append(ap_msg)
 
-    if is_busy:
-        is_busy = False
-        old_task = active_task_name
-        active_task_name = ""
+    cancelled, old_task = await session_fsm.cancel()
+    if cancelled:
         safe_old = html.escape(old_task)
         msgs.append(f"🛑 Cancelled active session: <b>{safe_old}</b>")
 
@@ -1216,17 +1313,16 @@ async def execute_council_session(
     4. execute (/exe): FAST & SILENT background evaluation & voting. Carries out buying/selling
        silently and responds that they've bought or sold due to consensus.
     """
-    global is_busy, active_task_name
-
     if not council:
         logger.error("Council orchestrator not initialized.")
         return False
 
     lead_bot = council.broadcaster.get_bot(council.agents_config[0].name)
 
-    if is_busy:
+    acquired, busy_task = await session_fsm.try_acquire(f"{mode.upper()}: {prompt[:35]}")
+    if not acquired:
         if lead_bot:
-            safe_task = html.escape(active_task_name)
+            safe_task = html.escape(busy_task)
             await lead_bot.send_message(
                 chat_id=chat_id,
                 text=f"⏳ The council is currently busy with: <b>{safe_task}</b>. Please wait or use /cancel.",
@@ -1238,59 +1334,59 @@ async def execute_council_session(
     if mood_override and mood_override in config.MOOD_PROMPTS:
         council.set_mood(mood_override)
 
-    # 1. Detect Solana CA and enrich with real on-chain dossier
-    mint, action, amount, symbol = SignalExtractor.extract(prompt)
-    if mint_override:
-        mint = mint_override
-
-    # If no mint but $TICKER or token symbol detected, auto-resolve via DexScreener
-    if not mint and symbol:
-        mint = await telemetry.search_solana_token_mint(symbol)
-    if not mint and mode in ("dve", "execute", "exe", "debate_vote", "debvote", "dv"):
-        first_token = prompt.strip().split()[0].replace("$", "").upper()
-        if 2 <= len(first_token) <= 10 and first_token.isalnum() and first_token not in ("BUY", "SELL", "WHAT", "HOW", "WHY"):
-            resolved = await telemetry.search_solana_token_mint(first_token)
-            if resolved:
-                mint = resolved
-
-    dossier = None
-    if mint:
-        dossier = await telemetry.fetch_token_dossier(mint)
-        if dossier and dossier.get("mint"):
-            mint = dossier["mint"]
-            if config.INCUBATOR_ENABLED:
-                token_incubator.add_candidate(
-                    mint=mint,
-                    symbol=dossier.get("symbol", ""),
-                    name=dossier.get("name", ""),
-                    price_usd=float(dossier.get("price_usd") or 0.0),
-                    liquidity_usd=float(dossier.get("liquidity_usd") or 0.0),
-                    fdv_usd=float(dossier.get("market_cap_usd") or dossier.get("fdv") or 0.0),
-                    notes="Analyzed by council command",
-                )
-
-    if dossier:
-        tok_name = dossier.get("name", "Token")
-        tok_symbol = dossier.get("symbol", "TOKEN")
-        dex = dossier.get("dex", "Solana DEX")
-        target_display = f"{tok_name} (${tok_symbol})"
-        enriched_prompt = telemetry.format_council_prompt_from_dossier(
-            dossier=dossier,
-            action=action,
-            amount_sol=amount,
-            user_context=prompt,
-        )
-    else:
-        tok_name = symbol or ""
-        tok_symbol = symbol or ""
-        dex = "Solana DEX"
-        target_display = prompt[:35]
-        enriched_prompt = prompt
-
-    is_busy = True
-    active_task_name = f"{mode.upper()}: {target_display}"
-
     try:
+        # 1. Detect Solana CA and enrich with real on-chain dossier
+        mint, action, amount, symbol = SignalExtractor.extract(prompt)
+        if mint_override:
+            mint = mint_override
+
+        # If no mint but $TICKER or token symbol detected, auto-resolve via DexScreener
+        if not mint and symbol:
+            mint = await telemetry.search_solana_token_mint(symbol)
+        if not mint and mode in ("dve", "execute", "exe", "debate_vote", "debvote", "dv"):
+            prompt_tokens = prompt.strip().split()
+            if prompt_tokens:
+                first_token = prompt_tokens[0].replace("$", "").upper()
+                if 2 <= len(first_token) <= 10 and first_token.isalnum() and first_token not in ("BUY", "SELL", "WHAT", "HOW", "WHY"):
+                    resolved = await telemetry.search_solana_token_mint(first_token)
+                    if resolved:
+                        mint = resolved
+
+        dossier = None
+        if mint:
+            dossier = await telemetry.fetch_token_dossier(mint)
+            if dossier and dossier.get("mint"):
+                mint = dossier["mint"]
+                if config.INCUBATOR_ENABLED:
+                    token_incubator.add_candidate(
+                        mint=mint,
+                        symbol=dossier.get("symbol", ""),
+                        name=dossier.get("name", ""),
+                        price_usd=float(dossier.get("price_usd") or 0.0),
+                        liquidity_usd=float(dossier.get("liquidity_usd") or 0.0),
+                        fdv_usd=float(dossier.get("market_cap_usd") or dossier.get("fdv") or 0.0),
+                        notes="Analyzed by council command",
+                    )
+
+        if dossier:
+            tok_name = dossier.get("name", "Token")
+            tok_symbol = dossier.get("symbol", "TOKEN")
+            dex = dossier.get("dex", "Solana DEX")
+            target_display = f"{tok_name} (${tok_symbol})"
+            enriched_prompt = telemetry.format_council_prompt_from_dossier(
+                dossier=dossier,
+                action=action,
+                amount_sol=amount,
+                user_context=prompt,
+            )
+        else:
+            tok_name = symbol or ""
+            tok_symbol = symbol or ""
+            dex = "Solana DEX"
+            target_display = prompt[:35]
+            enriched_prompt = prompt
+
+        await session_fsm.mark_running(f"{mode.upper()}: {target_display}")
         # Strictly crypto-only council enforcement
         if not mint and not dossier and not is_crypto_related(prompt):
             if lead_bot:
@@ -1397,8 +1493,6 @@ async def execute_council_session(
                     text=vote_summary.summary_text,
                 )
             if vote_summary.consensus_passed:
-                if mint and config.INCUBATOR_ENABLED:
-                    token_incubator.mark_bought(mint)
                 exec_res = await MSnifferExecutor.execute_consensus(
                     prompt=prompt,
                     consensus_text=vote_summary.summary_text,
@@ -1407,6 +1501,8 @@ async def execute_council_session(
                     broadcaster_bot=lead_bot,
                     reply_to_chat_id=chat_id,
                 )
+                if exec_res.success and mint and config.INCUBATOR_ENABLED:
+                    token_incubator.mark_bought(mint)
                 announcement = format_execution_announcement(exec_res)
                 if lead_bot:
                     await safe_send_message(
@@ -1457,8 +1553,6 @@ async def execute_council_session(
             vote_summary = await council.run_vote(prompt=enriched_prompt, chat_id=chat_id, reply_to_id=reply_to_id, silent=True)
 
             if vote_summary.consensus_passed:
-                if mint and config.INCUBATOR_ENABLED:
-                    token_incubator.mark_bought(mint)
                 exec_res = await MSnifferExecutor.execute_consensus(
                     prompt=prompt,
                     consensus_text=vote_summary.summary_text,
@@ -1467,6 +1561,8 @@ async def execute_council_session(
                     broadcaster_bot=lead_bot,
                     reply_to_chat_id=chat_id,
                 )
+                if exec_res.success and mint and config.INCUBATOR_ENABLED:
+                    token_incubator.mark_bought(mint)
 
                 safe_name = html.escape(tok_name)
                 safe_sym = html.escape(tok_symbol)
@@ -1536,8 +1632,7 @@ async def execute_council_session(
     finally:
         if mood_override:
             council.set_mood(old_mood)
-        is_busy = False
-        active_task_name = ""
+        await session_fsm.release()
 
 
 async def deb_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2026,13 +2121,17 @@ async def handle_group_message(update: Update, context: ContextTypes.DEFAULT_TYP
     elif re.search(r"(?:^|\s)(?:--?(?:auto-?exit|tp))\b", text, re.IGNORECASE):
         exit_strategy = "AUTO_EXIT"
 
-    # Take-Profit percentage override flag (-tp 75 or --tp 75)
+    # Take-Profit percentage override flag (-tp 75 or --tp 75) — admin-only and bounded
     tp_match = re.search(r"(?:-tp|--tp)\s+(\d+(?:\.\d+)?)", text, re.IGNORECASE)
     if tp_match:
-        try:
-            config.TAKE_PROFIT_PCT = float(tp_match.group(1))
-        except ValueError:
-            pass
+        auth_tp, _ = is_authorized_admin(update)
+        if auth_tp:
+            try:
+                parsed_tp = float(tp_match.group(1))
+                if math.isfinite(parsed_tp) and 5.0 <= parsed_tp <= 10000.0:
+                    config.TAKE_PROFIT_PCT = parsed_tp
+            except ValueError:
+                pass
 
     # Custom mood flag (-m ruthless or --mood ruthless)
     mood_match = re.search(r"(?:-m|--mood)\s+([a-zA-Z]+)", text, re.IGNORECASE)
@@ -2172,8 +2271,8 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     # Verify authorization
-    user = update.effective_user
-    if config.ADMIN_USER_IDS and user and user.id not in config.ADMIN_USER_IDS:
+    auth, _ = is_authorized_admin(update)
+    if not auth:
         await query.answer("⛔ Unauthorized: Only configured council admins can trigger actions.", show_alert=True)
         return
 
@@ -2732,7 +2831,10 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     if len(parts) >= 2:
         cmd_type = parts[0]
         mint = parts[1]
-        raw_amt = float(parts[2]) if len(parts) > 2 else config.DEFAULT_TRADE_AMOUNT_SOL
+        try:
+            raw_amt = float(parts[2]) if len(parts) > 2 else config.DEFAULT_TRADE_AMOUNT_SOL
+        except ValueError:
+            raw_amt = config.DEFAULT_TRADE_AMOUNT_SOL
         amount = config.validate_investment_amount(raw_amt)
         strat_code = parts[3] if len(parts) > 3 else "a"
         strategy = "HOLD_INDEFINITE" if strat_code == "h" else "AUTO_EXIT"
@@ -2814,7 +2916,7 @@ async def position_exit_watcher_loop(lead_bot: Bot):
                             f"🎯 <b>COUNCIL POSITION EXIT EXECUTED: SOLD {html.escape(pos.name)}</b>\n"
                             f"───────────────────────────────\n"
                             f"🪙 <b>Token:</b> {html.escape(pos.name)} (<code>${html.escape(pos.symbol)}</code>)\n"
-                            f"📉 <b>Exit Trigger:</b> <code>{reason}</code>\n"
+                            f"📉 <b>Exit Trigger:</b> <code>{html.escape(str(reason))}</code>\n"
                             f"💵 <b>Entry Price:</b> <code>${pos.entry_price_usd:.6f}</code> | <b>Exit:</b> <code>${curr_price:.6f}</code>\n"
                             f"📊 <b>Realized Performance:</b> <b>{pnl_badge}</b>\n"
                             f"⚡ <i>Proceeds returned to wallet for future trading & profit vault.</i>"
@@ -2914,7 +3016,7 @@ async def run_council():
     lead_agent, lead_app = apps[0]
 
     # Start dedicated background position exit monitor
-    asyncio.create_task(position_exit_watcher_loop(lead_bot=lead_app.bot))
+    watcher_task = asyncio.create_task(position_exit_watcher_loop(lead_bot=lead_app.bot))
 
     # Auto-resume persistent Autopilot if previously enabled
     if autopilot.enabled and config.GROUP_CHAT_ID:
@@ -2948,6 +3050,13 @@ async def run_council():
     except (asyncio.CancelledError, KeyboardInterrupt):
         logger.info("Shutting down council bots...")
     finally:
+        if autopilot.is_running:
+            await autopilot.stop()
+        watcher_task.cancel()
+        try:
+            await watcher_task
+        except asyncio.CancelledError:
+            pass
         for agent, app in apps:
             try:
                 await app.updater.stop()

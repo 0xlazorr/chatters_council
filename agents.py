@@ -550,7 +550,18 @@ class ResilientCouncilModelClient(ChatCompletionClient):
             )
 
     async def create_stream(self, messages, tools=(), json_output=None, extra_create_args=None, cancellation_token=None):
+        global _OPENROUTER_AVAILABLE
         safe_extra_args = extra_create_args if extra_create_args is not None else {}
+        if not _OPENROUTER_AVAILABLE:
+            fallback_res = await self._fallback.create(
+                messages=messages,
+                tools=tools,
+                json_output=json_output,
+                extra_create_args=safe_extra_args,
+                cancellation_token=cancellation_token,
+            )
+            yield fallback_res.content
+            return
         try:
             async for chunk in self._inner.create_stream(
                 messages=messages,
@@ -561,7 +572,9 @@ class ResilientCouncilModelClient(ChatCompletionClient):
             ):
                 yield chunk
         except Exception as e:
-            if "402" in str(e) or "credit" in str(e).lower():
+            err_str = str(e)
+            if "402" in err_str or "credit" in err_str.lower() or "balance" in err_str.lower():
+                _OPENROUTER_AVAILABLE = False
                 logger.warning(f"[{self.agent_name}] OpenRouter credit depleted (HTTP 402). Engaging fallback stream.")
             else:
                 logger.error(f"[{self.agent_name}] OpenRouter streaming error: {e}. Engaging resilient fallback stream.")
@@ -924,7 +937,7 @@ class CouncilOrchestrator:
             return f"Council mood updated to: <b>{self.current_mood.upper()}</b>"
         else:
             supported = ", ".join(config.MOOD_PROMPTS.keys())
-            return f"Unsupported mood '{mood}'. Supported options: <code>{supported}</code>"
+            return f"Unsupported mood '{html.escape(mood)}'. Supported options: <code>{supported}</code>"
 
     def get_mood_instruction(self) -> str:
         """Returns the prompt instruction for the active mood."""
@@ -1012,6 +1025,11 @@ class CouncilOrchestrator:
                 return True
         except Exception as e:
             logger.error(f"Error in single agent reply for {agent_name}: {e}")
+        finally:
+            try:
+                await client.close()
+            except Exception:
+                pass
         return False
 
     async def run_debate(
@@ -1058,6 +1076,14 @@ class CouncilOrchestrator:
             except Exception as e:
                 logger.error(f"Error during AutoGen debate stream: {e}", exc_info=True)
                 return False
+            finally:
+                for ag in autogen_agents:
+                    mc = getattr(ag, "_model_client", None)
+                    if mc and hasattr(mc, "close"):
+                        try:
+                            await mc.close()
+                        except Exception:
+                            pass
 
     async def run_vote(
         self, prompt: str, chat_id: int, reply_to_id: Optional[int] = None, silent: bool = False
@@ -1105,6 +1131,11 @@ class CouncilOrchestrator:
                     sim = SimulatedCouncilModelClient(agent_name=agent_cfg.name, role=agent_cfg.role_description)
                     res = await sim.create(messages=messages)
                     content = res.content.strip() if hasattr(res, "content") else str(res).strip()
+                finally:
+                    try:
+                        await client.close()
+                    except Exception:
+                        pass
 
                 if not silent and chat_id:
                     await self.broadcaster.broadcast_message(

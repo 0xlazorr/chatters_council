@@ -10,13 +10,15 @@ Allows the AI Council to operate continuously in the background without manual i
 """
 
 import asyncio
+from collections import OrderedDict
+from enum import Enum
 import html
 import json
 import logging
 import os
 import re
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 import urllib.request
 
 from telegram import Bot
@@ -197,7 +199,10 @@ def format_autonomous_buy_card(
     symbol = html.escape(dossier.get("symbol", "TOKEN"))
     mint = dossier.get("mint", "")
     dex = html.escape(dossier.get("dex", "Solana DEX"))
-    pair_url = dossier.get("pair_url") or f"https://dexscreener.com/solana/{mint}"
+    raw_pair_url = str(dossier.get("pair_url") or "")
+    if not raw_pair_url.startswith(("https://", "http://")):
+        raw_pair_url = f"https://dexscreener.com/solana/{mint}"
+    pair_url = html.escape(raw_pair_url, quote=True)
 
     price = float(dossier.get("price_usd") or 0.0)
     mcap = float(dossier.get("market_cap_usd") or dossier.get("fdv") or 0.0)
@@ -253,14 +258,39 @@ def format_autonomous_buy_card(
     return "\n".join(lines)
 
 
+class AutopilotState(str, Enum):
+    """Explicit lifecycle states for the AutopilotEngine FSM."""
+    IDLE = "IDLE"
+    STARTING = "STARTING"
+    RUNNING = "RUNNING"
+    STOPPING = "STOPPING"
+    PAUSED_LOW_BALANCE = "PAUSED_LOW_BALANCE"
+    ERROR = "ERROR"
+
+
+AUTOPILOT_TRANSITIONS: Dict[AutopilotState, Set[AutopilotState]] = {
+    AutopilotState.IDLE: {AutopilotState.STARTING},
+    AutopilotState.STARTING: {AutopilotState.RUNNING, AutopilotState.IDLE, AutopilotState.ERROR},
+    AutopilotState.RUNNING: {AutopilotState.STOPPING, AutopilotState.PAUSED_LOW_BALANCE, AutopilotState.ERROR},
+    AutopilotState.STOPPING: {AutopilotState.IDLE},
+    AutopilotState.PAUSED_LOW_BALANCE: {AutopilotState.STARTING, AutopilotState.IDLE},
+    AutopilotState.ERROR: {AutopilotState.STARTING, AutopilotState.IDLE},
+}
+
+
 class AutopilotEngine:
     """Manages the autonomous continuous trading loop for the AI Council."""
 
+    MAX_EVALUATED_MINTS = 1000
+
+    parse_duration_string = staticmethod(parse_duration_string)
+    format_interval = staticmethod(format_interval)
+
     def __init__(self):
-        self.is_running: bool = False
+        self.state: AutopilotState = AutopilotState.IDLE
         self._task: Optional[asyncio.Task] = None
         self._wake_event: asyncio.Event = asyncio.Event()
-        self.evaluated_mints: Set[str] = set()
+        self._evaluated_mints: "OrderedDict[str, None]" = OrderedDict()
         self.cycle_count: int = 0
         self.trades_executed: int = 0
         self.trades_approved: int = 0
@@ -269,6 +299,33 @@ class AutopilotEngine:
         self.scan_interval_seconds: int = 900
         self.enabled: bool = False
         self._load_config()
+
+    @property
+    def is_running(self) -> bool:
+        return self.state == AutopilotState.RUNNING
+
+    @property
+    def evaluated_mints(self) -> "OrderedDict[str, None]":
+        return self._evaluated_mints
+
+    def _record_evaluated_mint(self, mint: str) -> None:
+        if mint in self._evaluated_mints:
+            self._evaluated_mints.move_to_end(mint)
+        else:
+            self._evaluated_mints[mint] = None
+            while len(self._evaluated_mints) > self.MAX_EVALUATED_MINTS:
+                self._evaluated_mints.popitem(last=False)
+
+    def transition_to(self, target: Union[AutopilotState, str]) -> None:
+        """Explicitly validates and executes FSM state transitions for Autopilot."""
+        new_state = AutopilotState(target)
+        if new_state == self.state:
+            return
+        allowed = AUTOPILOT_TRANSITIONS.get(self.state, set())
+        if new_state not in allowed:
+            raise ValueError(f"Illegal Autopilot FSM transition: {self.state.value} -> {new_state.value}")
+        logger.debug(f"Autopilot FSM transition: {self.state.value} -> {new_state.value}")
+        self.state = new_state
 
     def _load_config(self):
         """Loads saved autopilot scan interval and enabled state from local storage."""
@@ -287,14 +344,16 @@ class AutopilotEngine:
             logger.debug(f"Could not load autopilot config file: {e}")
 
     def _save_config(self):
-        """Saves current scan interval and enabled state to disk for cross-restart persistence."""
+        """Saves current scan interval and enabled state atomically to disk for cross-restart persistence."""
         try:
             os.makedirs(os.path.dirname(AUTOPILOT_CONFIG_FILE), exist_ok=True)
-            with open(AUTOPILOT_CONFIG_FILE, "w", encoding="utf-8") as f:
+            tmp_path = AUTOPILOT_CONFIG_FILE + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump({
                     "scan_interval_seconds": self.scan_interval_seconds,
                     "enabled": self.enabled,
                 }, f, indent=2)
+            os.replace(tmp_path, AUTOPILOT_CONFIG_FILE)
         except Exception as e:
             logger.error(f"Failed to save autopilot config: {e}")
 
@@ -342,17 +401,18 @@ class AutopilotEngine:
         scan_interval: Optional[int] = None,
     ) -> Tuple[bool, str]:
         """Starts the autonomous scanning & trading loop."""
-        if self.is_running:
+        if self.state in (AutopilotState.RUNNING, AutopilotState.STARTING):
             return False, "⚠️ Autopilot is already active and scanning tokens."
 
         if scan_interval and scan_interval >= 30:
             self.set_interval(scan_interval)
 
-        self.is_running = True
+        self.transition_to(AutopilotState.STARTING)
         self.enabled = True
         self._save_config()
         self.start_timestamp = time.time()
         self._wake_event.clear()
+        self.transition_to(AutopilotState.RUNNING)
         self._task = asyncio.create_task(
             self._run_loop(chat_id=chat_id, lead_bot=lead_bot, council=council_orchestrator)
         )
@@ -372,9 +432,11 @@ class AutopilotEngine:
     async def stop(self) -> str:
         """Stops the autonomous loop cleanly."""
         if not self.is_running:
+            if self.state in (AutopilotState.PAUSED_LOW_BALANCE, AutopilotState.ERROR):
+                self.transition_to(AutopilotState.IDLE)
             return "ℹ️ Autopilot is not currently running."
 
-        self.is_running = False
+        self.transition_to(AutopilotState.STOPPING)
         self.enabled = False
         self._save_config()
         self._wake_event.set()
@@ -385,6 +447,7 @@ class AutopilotEngine:
             except asyncio.CancelledError:
                 pass
         self._task = None
+        self.transition_to(AutopilotState.IDLE)
         logger.info("🛑 Autopilot halted by admin command.")
         return "🛑 <b>AUTOPILOT HALTED:</b> Autonomous loop stopped. System returned to manual trigger mode."
 
@@ -579,7 +642,7 @@ class AutopilotEngine:
                                     f"🎯 <b>COUNCIL POSITION EXIT EXECUTED: SOLD {html.escape(pos.name)}</b>\n"
                                     f"───────────────────────────────\n"
                                     f"🪙 <b>Token:</b> {html.escape(pos.name)} (<code>${html.escape(pos.symbol)}</code>)\n"
-                                    f"📉 <b>Exit Trigger:</b> <code>{reason}</code>\n"
+                                    f"📉 <b>Exit Trigger:</b> <code>{html.escape(str(reason))}</code>\n"
                                     f"💵 <b>Entry Price:</b> <code>${pos.entry_price_usd:.6f}</code> | <b>Exit:</b> <code>${curr_price:.6f}</code>\n"
                                     f"📊 <b>Realized Performance:</b> <b>{pnl_badge}</b>\n"
                                     f"⚡ <i>SOL proceeds returned to wallet for future trading & profit vault.</i>"
@@ -620,7 +683,7 @@ class AutopilotEngine:
                         alert_msg = (
                             "🛑 <b>AUTOPILOT PAUSED: INSUFFICIENT SOL IN WALLET</b>\n"
                             "───────────────────────────────\n"
-                            f"💳 <b>Wallet:</b> <code>{wallet_addr}</code>\n"
+                            f"💳 <b>Wallet:</b> <code>{html.escape(str(wallet_addr))}</code>\n"
                             f"💰 <b>Current Balance:</b> <code>{sol_bal:.4f} SOL</code>\n"
                             f"⚠️ <b>Required Min:</b> <code>{min_required:.4f} SOL</code>\n"
                             "───────────────────────────────\n"
@@ -632,7 +695,9 @@ class AutopilotEngine:
                         except Exception as e:
                             logger.error(f"Failed to send low balance alert: {e}")
 
-                        self.is_running = False
+                        self.enabled = False
+                        self._save_config()
+                        self.transition_to(AutopilotState.PAUSED_LOW_BALANCE)
                         break
 
                 # -------------------------------------------------------------
@@ -697,9 +762,7 @@ class AutopilotEngine:
                         mint = cand["mint"]
                         if mint in self.evaluated_mints or mint in open_mints:
                             continue
-                        if len(self.evaluated_mints) > 1000:
-                            self.evaluated_mints = set(list(self.evaluated_mints)[-500:])
-                        self.evaluated_mints.add(mint)
+                        self._record_evaluated_mint(mint)
 
                         # Strict background filter: liquidity > $10k, vol > $25k, momentum > +1%
                         enriched = await self._enrich_candidate(mint)
@@ -858,7 +921,10 @@ class AutopilotEngine:
             logger.info("Autopilot task cancelled cleanly.")
         except Exception as e:
             logger.error(f"Unexpected error in Autopilot loop: {e}", exc_info=True)
-            self.is_running = False
+            self.enabled = False
+            self._save_config()
+            if self.state == AutopilotState.RUNNING:
+                self.transition_to(AutopilotState.ERROR)
             try:
                 await lead_bot.send_message(
                     chat_id=chat_id,

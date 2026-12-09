@@ -8,6 +8,7 @@ Allows the admin to customize and edit voting instructions for the 5 council bot
 - Dynamically injected into all AI voting prompts (/exe, /vot, /dve, and /auto)
 """
 
+import html
 import json
 import logging
 import os
@@ -54,16 +55,18 @@ class ContextManager:
                 logger.error(f"Error loading council context file: {e}")
 
     def _save(self):
-        """Persists current context to disk."""
+        """Persists current context atomically to disk."""
         try:
             os.makedirs(os.path.dirname(self.filepath), exist_ok=True)
-            with open(self.filepath, "w", encoding="utf-8") as f:
+            tmp_path = self.filepath + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump({
                     "active_context": self.active_context,
                     "preset_name": self.preset_name,
                     "updated_at": self.updated_at,
                     "updated_by": self.updated_by,
                 }, f, indent=2)
+            os.replace(tmp_path, self.filepath)
         except Exception as e:
             logger.error(f"Error saving council context file: {e}")
 
@@ -87,7 +90,7 @@ class ContextManager:
         self.updated_by = updated_by
         self._save()
         logger.info(f"Updated Council Context to [{self.preset_name}]: {cleaned}")
-        return True, f"✅ <b>Council Voting Context Updated [{self.preset_name}]</b>\n\n<i>\"{cleaned}\"</i>"
+        return True, f"✅ <b>Council Voting Context Updated [{html.escape(self.preset_name)}]</b>\n\n<i>\"{html.escape(cleaned)}\"</i>"
 
     def apply_preset(self, preset_key: str, updated_by: str = "Admin") -> Tuple[bool, str]:
         """Applies a built-in strategy preset."""
@@ -114,14 +117,14 @@ class ContextManager:
         else:
             time_ago = f"{elapsed // 86400}d ago"
 
-        badge = f"🏷️ <b>Preset:</b> <code>{self.preset_name}</code>"
+        badge = f"🏷️ <b>Preset:</b> <code>{html.escape(self.preset_name)}</code>"
         return (
-            f"🧠 <b>AI COUNCIL VOTING CONTEXT & DIRECTIVES</b>\n"
+            f"🧠 <b>AI COUNCIL VOTING CONTEXT &amp; DIRECTIVES</b>\n"
             f"───────────────────────────────\n"
             f"{badge}\n"
-            f"🕒 <b>Last Updated:</b> <code>{time_ago}</code> (by {self.updated_by})\n\n"
+            f"🕒 <b>Last Updated:</b> <code>{time_ago}</code> (by {html.escape(str(self.updated_by))})\n\n"
             f"📋 <b>Active Voting Instructions:</b>\n"
-            f"<i>\"{self.active_context}\"</i>\n"
+            f"<i>\"{html.escape(self.active_context)}\"</i>\n"
             f"───────────────────────────────\n"
             f"<b>How to Customize:</b>\n"
             f"• Type <code>/context &lt;instructions&gt;</code> to set any custom rules.\n"

@@ -59,7 +59,11 @@ class Position:
         """Explicitly validates and executes state transitions for a position."""
         target = PositionStatus(new_status)
         current = PositionStatus(self.status)
-        if current == PositionStatus.CLOSED and target != PositionStatus.CLOSED:
+        valid_transitions = {
+            PositionStatus.OPEN: {PositionStatus.OPEN, PositionStatus.CLOSED},
+            PositionStatus.CLOSED: {PositionStatus.CLOSED},
+        }
+        if target not in valid_transitions.get(current, set()):
             raise ValueError(f"Cannot transition closed position for mint {self.mint} back to {target.value}")
         self.status = target.value
 
@@ -90,9 +94,20 @@ class PositionManager:
         except Exception as e:
             logger.error(f"Error loading positions from {self.filepath}: {e}")
 
+    MAX_CLOSED_POSITIONS = 200
+
+    def _prune_closed_positions(self):
+        """Bounds memory and disk growth by keeping only the most recent closed positions."""
+        closed = [p for p in self.positions.values() if p.status == PositionStatus.CLOSED.value]
+        if len(closed) > self.MAX_CLOSED_POSITIONS:
+            closed.sort(key=lambda p: p.exit_timestamp or p.entry_timestamp)
+            for old_pos in closed[: len(closed) - self.MAX_CLOSED_POSITIONS]:
+                self.positions.pop(old_pos.mint, None)
+
     def _save(self):
         """Persists positions atomically to disk."""
         try:
+            self._prune_closed_positions()
             os.makedirs(os.path.dirname(self.filepath), exist_ok=True)
             data = [asdict(p) for p in self.positions.values()]
             tmp_path = self.filepath + ".tmp"
@@ -125,13 +140,14 @@ class PositionManager:
         else:
             strat = "TRAILING_RUNNER"
 
+        safe_entry = entry_price_usd if entry_price_usd > 0 else 0.0001
         pos = Position(
             mint=mint,
             symbol=symbol or "UNKNOWN",
             name=name or "Unknown Token",
-            entry_price_usd=entry_price_usd if entry_price_usd > 0 else 0.0001,
-            current_price_usd=entry_price_usd,
-            peak_price_usd=entry_price_usd,
+            entry_price_usd=safe_entry,
+            current_price_usd=safe_entry,
+            peak_price_usd=safe_entry,
             amount_sol=amount_sol,
             entry_timestamp=time.time(),
             status="OPEN",
@@ -158,7 +174,7 @@ class PositionManager:
         """Updates the exit strategy for an existing open position."""
         pos = self.positions.get(mint)
         if not pos or pos.status != "OPEN":
-            return False, f"No open position found for token <code>{mint}</code>"
+            return False, f"No open position found for token <code>{html.escape(mint)}</code>"
 
         strat = strategy.upper()
         if strat in ("TRAILING_RUNNER", "RUNNER", "TRAIL", "LONG", "SMART", "SMART_RUNNER"):
