@@ -15,7 +15,9 @@ Implements the user's core profit security rule:
 import asyncio
 import json
 import logging
+import math
 import os
+import tempfile
 import time
 import urllib.request
 from typing import Any, Dict, Optional, Tuple
@@ -62,9 +64,11 @@ class ProfitVaultManager:
             logger.error(f"Error loading vault state from {self.filepath}: {e}")
 
     def _save(self):
-        """Persists vault state to disk."""
+        """Persists vault state atomically to disk."""
+        tmp_path = None
         try:
-            os.makedirs(os.path.dirname(self.filepath), exist_ok=True)
+            parent_dir = os.path.dirname(self.filepath) or "."
+            os.makedirs(parent_dir, exist_ok=True)
             data = {
                 "threshold_usd": self.threshold_usd,
                 "baseline_sol_balance": self.baseline_sol_balance,
@@ -73,16 +77,25 @@ class ProfitVaultManager:
                 "last_sweep_timestamp": self.last_sweep_timestamp,
                 "last_sol_price_usd": self.last_sol_price_usd,
             }
-            tmp_path = self.filepath + ".tmp"
-            with open(tmp_path, "w", encoding="utf-8") as f:
+            fd, tmp_path = tempfile.mkstemp(prefix=".vault_", suffix=".tmp", dir=parent_dir)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp_path, self.filepath)
+            tmp_path = None
         except Exception as e:
             logger.error(f"Error saving vault state to {self.filepath}: {e}")
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
     def set_threshold(self, new_amount: float) -> Tuple[bool, str]:
         """Customizes the dollar profit threshold that triggers an automated USDT sweep."""
-        if new_amount < 5.0:
+        if not isinstance(new_amount, (int, float)) or not math.isfinite(new_amount) or new_amount < 5.0:
             return False, "Minimum profit vault threshold is $5.00 USD."
         self.threshold_usd = round(float(new_amount), 2)
         self._save()
@@ -91,6 +104,8 @@ class ProfitVaultManager:
 
     def reset_baseline(self, new_balance: float):
         """Resets the baseline SOL balance (e.g. after manual deposits or withdrawals)."""
+        if not isinstance(new_balance, (int, float)) or not math.isfinite(new_balance) or new_balance < 0:
+            raise ValueError("Baseline SOL balance must be a finite non-negative number.")
         self.baseline_sol_balance = round(float(new_balance), 4)
         self._save()
         logger.info(f"Reset Profit Vault baseline to {self.baseline_sol_balance:.4f} SOL")

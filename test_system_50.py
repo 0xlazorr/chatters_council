@@ -28,7 +28,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 # Configure paths
 CHATTERS_DIR = os.path.dirname(os.path.abspath(__file__))
-MSNIFFER_DIR = os.environ.get("MSNIFFER_DIR", os.path.expanduser("~/market_sniffer_bot"))
+MSNIFFER_DIR = os.environ.get("MSNIFFER_DIR", "")
 
 if CHATTERS_DIR not in sys.path:
     sys.path.insert(0, CHATTERS_DIR)
@@ -36,17 +36,18 @@ if CHATTERS_DIR not in sys.path:
 # 1. Load chatters config first
 import config
 
-# 2. Add market_sniffer_bot to sys.path and inject non-colliding config attributes
-if MSNIFFER_DIR not in sys.path:
+# 2. Optionally add market_sniffer_bot to sys.path when MSNIFFER_DIR is configured
+if MSNIFFER_DIR and os.path.isdir(MSNIFFER_DIR) and MSNIFFER_DIR not in sys.path:
     sys.path.append(MSNIFFER_DIR)
 
-ms_cfg_spec = importlib.util.spec_from_file_location("ms_cfg", os.path.join(MSNIFFER_DIR, "config.py"))
-if ms_cfg_spec and ms_cfg_spec.loader:
-    ms_cfg = importlib.util.module_from_spec(ms_cfg_spec)
-    ms_cfg_spec.loader.exec_module(ms_cfg)
-    for attr in dir(ms_cfg):
-        if not hasattr(config, attr):
-            setattr(config, attr, getattr(ms_cfg, attr))
+if MSNIFFER_DIR and os.path.isfile(os.path.join(MSNIFFER_DIR, "config.py")):
+    ms_cfg_spec = importlib.util.spec_from_file_location("ms_cfg", os.path.join(MSNIFFER_DIR, "config.py"))
+    if ms_cfg_spec and ms_cfg_spec.loader:
+        ms_cfg = importlib.util.module_from_spec(ms_cfg_spec)
+        ms_cfg_spec.loader.exec_module(ms_cfg)
+        for attr in dir(ms_cfg):
+            if not hasattr(config, attr):
+                setattr(config, attr, getattr(ms_cfg, attr))
 
 # Import system modules
 from executor import SignalExtractor, ExecutionResult, SOLANA_CA_REGEX
@@ -728,9 +729,10 @@ class TestSystemReliability(unittest.TestCase):
 
     def test_49_rel_systemd_unit_syntax_valid(self):
         """49. Reliability: Verify systemd service unit files have valid ExecStart paths and syntax."""
+        systemd_user_dir = os.path.expanduser("~/.config/systemd/user")
         services = [
-            os.path.expanduser("~/.config/systemd/user/chattersbot.service"),
-            os.path.expanduser("~/.config/systemd/user/msnifferbot.service"),
+            os.path.join(systemd_user_dir, "chattersbot.service"),
+            os.path.join(systemd_user_dir, "msnifferbot.service"),
         ]
         for svc in services:
             if os.path.exists(svc):

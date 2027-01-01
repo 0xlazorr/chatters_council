@@ -5,7 +5,7 @@ Handles:
 - Telegram Bot tokens for all AI agents (expandable from 5 to 15 bots)
 - AutoGen LLM backend configurations (OpenRouter unified endpoint or native providers)
 - Telegram group permissions, admin whitelist, and council debate settings
-- MSniffer crypto execution parameters (Telegram, Webhook, Local IPC)
+- Standalone execution & paper treasury engine (with optional generic HTTP webhook / Telegram dispatch)
 - Dynamic council mood & personality profiles
 """
 
@@ -52,7 +52,7 @@ def _parse_int_safe(val: str, default: int = 0) -> int:
     except Exception:
         return default
 
-# Telegram Group Chat ID where debates & votes occur (e.g. -1004310499587)
+# Telegram Group Chat ID where debates & votes occur (e.g. -1001234567890)
 GROUP_CHAT_ID: int = _parse_int_safe(os.getenv("GROUP_CHAT_ID", os.getenv("TELEGRAM_GROUP_CHAT_ID", "0")), 0)
 
 # Whitelist of Telegram Admin User IDs permitted to trigger council commands
@@ -164,20 +164,52 @@ async def check_openrouter_status() -> Dict[str, Any]:
 
 
 # =============================================================================
-# 3. EXTERNAL TASK EXECUTION (MSniffer Bot Integration)
+# 3. STANDALONE EXECUTION ENGINE (Paper Treasury by default, Optional Webhook)
 # =============================================================================
 
-# Dispatch mode: "webhook", "telegram", "local_ipc", or "all"
-MSNIFFER_DISPATCH_MODE: str = os.getenv("MSNIFFER_DISPATCH_MODE", "webhook").strip().lower()
+# Execution mode: "paper" (standalone default, zero external dependencies),
+# "webhook" (generic external HTTP POST endpoint), "telegram", or "all".
+# Legacy MSNIFFER_* env vars remain supported as opt-in fallbacks.
+EXECUTION_MODE: str = (
+    os.getenv("EXECUTION_MODE")
+    or os.getenv("MSNIFFER_DISPATCH_MODE")
+    or "paper"
+).strip().lower()
 
-# Local HTTP Webhook endpoint of Market Sniffer (POST /trade or POST /signal)
-MSNIFFER_WEBHOOK_URL: str = os.getenv("MSNIFFER_WEBHOOK_URL", "http://127.0.0.1:8088/trade").strip()
+# Optional external HTTP Webhook endpoint (POST /trade) when EXECUTION_MODE=webhook
+EXECUTION_WEBHOOK_URL: str = (
+    os.getenv("EXECUTION_WEBHOOK_URL")
+    or os.getenv("MSNIFFER_WEBHOOK_URL")
+    or ""
+).strip()
 
-# Shared authentication secret key for MSniffer webhook/signals
-MSNIFFER_SECRET: str = os.getenv("MSNIFFER_SECRET", os.getenv("ORCHESTRATOR_SECRET", "")).strip()
+# Optional shared authentication secret for webhook header (X-Orchestrator-Secret)
+EXECUTION_SECRET: str = (
+    os.getenv("EXECUTION_SECRET")
+    or os.getenv("MSNIFFER_SECRET")
+    or os.getenv("ORCHESTRATOR_SECRET")
+    or ""
+).strip()
 
-# Telegram Chat ID or Username where MSniffer signals should be broadcast
-MSNIFFER_CHAT_ID: str = os.getenv("MSNIFFER_CHAT_ID", "@Msnifferbot").strip()
+# Optional Telegram Chat ID for broadcast dispatch when EXECUTION_MODE=telegram
+EXECUTION_TELEGRAM_CHAT_ID: str = (
+    os.getenv("EXECUTION_TELEGRAM_CHAT_ID")
+    or os.getenv("MSNIFFER_CHAT_ID")
+    or ""
+).strip()
+
+# Initial SOL balance for standalone paper treasury wallet
+try:
+    _raw_paper_sol = float(os.getenv("PAPER_WALLET_INITIAL_SOL", "10.0"))
+    PAPER_WALLET_INITIAL_SOL: float = max(0.0, _raw_paper_sol)
+except ValueError:
+    PAPER_WALLET_INITIAL_SOL = 10.0
+
+# Backward-compatible aliases (no hardcoded external endpoints)
+MSNIFFER_DISPATCH_MODE: str = EXECUTION_MODE
+MSNIFFER_WEBHOOK_URL: str = EXECUTION_WEBHOOK_URL
+MSNIFFER_SECRET: str = EXECUTION_SECRET
+MSNIFFER_CHAT_ID: str = EXECUTION_TELEGRAM_CHAT_ID
 
 # Allowed investment options in SOL (Strict presets to prevent dangerous typos or wild custom amounts)
 ALLOWED_INVESTMENT_OPTIONS: List[float] = [0.05, 0.10, 0.25, 0.50, 1.00]

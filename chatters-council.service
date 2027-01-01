@@ -1,0 +1,19 @@
+[Unit]
+Description=Chatters Council Multi-Agent Telegram Service (Owner Self-Hosted)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/chatters_council
+ExecStart=/usr/bin/env python3 %h/chatters_council/server.py
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

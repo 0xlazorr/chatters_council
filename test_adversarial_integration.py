@@ -23,22 +23,23 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 CHATTERS_DIR = os.path.dirname(os.path.abspath(__file__))
-MSNIFFER_DIR = os.environ.get("MSNIFFER_DIR", os.path.expanduser("~/market_sniffer_bot"))
+MSNIFFER_DIR = os.environ.get("MSNIFFER_DIR", "")
 
 if CHATTERS_DIR not in sys.path:
     sys.path.insert(0, CHATTERS_DIR)
-if MSNIFFER_DIR not in sys.path:
+if MSNIFFER_DIR and os.path.isdir(MSNIFFER_DIR) and MSNIFFER_DIR not in sys.path:
     sys.path.append(MSNIFFER_DIR)
 
 import config
-# Inject non-colliding attributes
-ms_cfg_spec = importlib.util.spec_from_file_location("ms_cfg", os.path.join(MSNIFFER_DIR, "config.py"))
-if ms_cfg_spec and ms_cfg_spec.loader:
-    ms_cfg = importlib.util.module_from_spec(ms_cfg_spec)
-    ms_cfg_spec.loader.exec_module(ms_cfg)
-    for attr in dir(ms_cfg):
-        if not hasattr(config, attr):
-            setattr(config, attr, getattr(ms_cfg, attr))
+# Optionally load Msniffer config when running cross-repo integration tests
+if MSNIFFER_DIR and os.path.isfile(os.path.join(MSNIFFER_DIR, "config.py")):
+    ms_cfg_spec = importlib.util.spec_from_file_location("ms_cfg", os.path.join(MSNIFFER_DIR, "config.py"))
+    if ms_cfg_spec and ms_cfg_spec.loader:
+        ms_cfg = importlib.util.module_from_spec(ms_cfg_spec)
+        ms_cfg_spec.loader.exec_module(ms_cfg)
+        for attr in dir(ms_cfg):
+            if not hasattr(config, attr):
+                setattr(config, attr, getattr(ms_cfg, attr))
 
 from executor import SignalExtractor, ExecutionResult, MSnifferExecutor
 from orchestrator_receiver import SignalParser, TradeSignal, SecurityValidator
@@ -206,7 +207,8 @@ class TestIntegrationChattersAndMSniffer(unittest.TestCase):
             wallet_info = loop.run_until_complete(MSnifferExecutor.get_wallet_status())
             self.assertTrue(wallet_info["online"], "Market Sniffer HTTP health endpoint returned offline!")
             self.assertTrue(len(wallet_info["wallet"]) >= 32, f"Invalid wallet returned: {wallet_info['wallet']}")
-            self.assertEqual(wallet_info["execution_user_id"], 2068383520)
+            self.assertIsInstance(wallet_info["execution_user_id"], int)
+            self.assertGreater(wallet_info["execution_user_id"], 0)
             self.assertIsInstance(wallet_info["sol_balance"], float)
         finally:
             loop.close()

@@ -116,28 +116,45 @@ async def fetch_token_dossier(identifier: str) -> Optional[Dict[str, Any]]:
     )
 
     pairs = (dex_data or {}).get("pairs") or []
-    # Pick pair with highest liquidity
+    # Strictly filter to Solana pairs before selecting highest liquidity
+    sol_pairs = [p for p in pairs if (p.get("chainId") or "").lower() == "solana"]
     best_pair = None
-    if pairs:
+    if sol_pairs:
         best_pair = max(
-            pairs,
+            sol_pairs,
             key=lambda p: float((p.get("liquidity") or {}).get("usd") or 0.0)
         )
 
-    # Parse RugCheck security data
-    rug = rug_data or {}
+    # Parse RugCheck security data safely (authorities live under `token`, not `tokenMeta`)
+    rug = rug_data if isinstance(rug_data, dict) else {}
     token_meta = rug.get("tokenMeta") or {}
-    mint_auth_raw = token_meta.get("mintAuthority")
-    freeze_auth_raw = token_meta.get("freezeAuthority")
+    token_info = rug.get("token") if isinstance(rug.get("token"), dict) else None
 
-    mint_auth = "REVOKED 🟢" if mint_auth_raw is None else "ACTIVE ⚠️"
-    freeze_auth = "REVOKED 🟢" if freeze_auth_raw is None else "ACTIVE ⚠️"
-    score = rug.get("score", 0)
+    if token_info is None:
+        mint_auth = "UNVERIFIED ⚠️"
+        freeze_auth = "UNVERIFIED ⚠️"
+    else:
+        mint_auth_raw = token_info.get("mintAuthority")
+        freeze_auth_raw = token_info.get("freezeAuthority")
+        mint_auth = "REVOKED 🟢" if mint_auth_raw is None else "ACTIVE ⚠️"
+        freeze_auth = "REVOKED 🟢" if freeze_auth_raw is None else "ACTIVE ⚠️"
+
+    try:
+        score = float(rug.get("score") or 0)
+    except (ValueError, TypeError):
+        score = 0.0
+
+    def _safe_pct(val: Any) -> float:
+        try:
+            return float(str(val or 0).replace("%", "").strip())
+        except (ValueError, TypeError):
+            return 0.0
+
     top_holders = rug.get("topHolders") or []
-    top1_pct = round(float(top_holders[0].get("pct", 0) or 0), 2) if top_holders else 0.0
-    top10_pct = round(sum(float(h.get("pct", 0) or 0) for h in top_holders[:10]), 2)
-    risks = [rk.get("name") for rk in (rug.get("risks") or []) if rk.get("name")]
-    lp_locked_pct = round(float(rug.get("lpLockedPct") or 0.0), 1)
+    top1_pct = round(_safe_pct(top_holders[0].get("pct", 0)), 2) if top_holders and isinstance(top_holders[0], dict) else 0.0
+    top10_pct = round(sum(_safe_pct(h.get("pct", 0)) for h in top_holders[:10] if isinstance(h, dict)), 2)
+    risks = [rk.get("name") for rk in (rug.get("risks") or []) if isinstance(rk, dict) and rk.get("name")]
+    lp_locked_pct = round(_safe_pct(rug.get("lpLockedPct", 0.0)), 1)
 
     if not best_pair:
         logger.warning(f"No active DEX trading pairs found on Solana for {clean_mint}")

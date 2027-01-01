@@ -354,7 +354,7 @@ class CouncilCommandHandler(CommandHandler):
     """
     COUNCIL_BOT_USERNAMES = {
         "claudetalkbbot", "gpttalkbbot", "deepseektalkbbot",
-        "geminitalkbbot", "groktalkbbot", "council", "chatters", "msnifferbot"
+        "geminitalkbbot", "groktalkbbot", "council", "chatters"
     }
 
     def check_update(self, update: object):
@@ -546,7 +546,8 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"💳 <b>Wallet SOL:</b> <code>{sol_bal:.4f} SOL</code> ({wallet_addr[:6]}...{wallet_addr[-4:] if len(wallet_addr) > 10 else ''})",
         f"📍 <b>Group Chat ID:</b> <code>{config.GROUP_CHAT_ID or chat_id}</code>",
         f"⚡ <b>Consensus Threshold:</b> <code>{config.CONSENSUS_THRESHOLD * 100:.0f}%</code>",
-        f"🐕 <b>MSniffer Endpoint:</b> <code>{config.MSNIFFER_WEBHOOK_URL}</code>",
+        f"📡 <b>Execution Engine:</b> <code>{html.escape(config.EXECUTION_MODE.upper())}"
+        f"{' (' + html.escape(config.EXECUTION_WEBHOOK_URL) + ')' if config.EXECUTION_MODE == 'webhook' and config.EXECUTION_WEBHOOK_URL else ''}</code>",
         "",
         "<b>Agent Roster:</b>",
     ]
@@ -581,22 +582,24 @@ async def incubator_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def wallet_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Displays Market Sniffer execution wallet pubkey and live SOL balance."""
+    """Displays Council execution treasury status and live SOL balance."""
     chat_id = check_and_record_chat_id(update)
     wallet_info = await MSnifferExecutor.get_wallet_status()
 
     is_online = wallet_info.get("online", False)
-    status_icon = "🟢 Online" if is_online else "🔴 Offline (Start with 'bots start sniffer')"
+    exec_mode = str(wallet_info.get("mode") or config.EXECUTION_MODE).upper()
+    status_icon = f"🟢 Online ({exec_mode})" if is_online else f"🔴 Offline ({exec_mode})"
     pubkey = wallet_info.get("wallet", "Unavailable")
     sol_bal = wallet_info.get("sol_balance", 0.0)
 
-    solscan_url = f"https://solscan.io/account/{pubkey}" if pubkey and pubkey != "Unavailable" else ""
+    is_real_pubkey = bool(pubkey) and pubkey not in ("Unavailable", "COUNCIL-PAPER-TREASURY")
+    solscan_url = f"https://solscan.io/account/{pubkey}" if is_real_pubkey else ""
 
     lines = [
         "💳 <b>COUNCIL TRADING WALLET STATUS</b>",
         "───────────────────────────────",
-        f"🐕 <b>Market Sniffer:</b> {status_icon}",
-        f"🔑 <b>Public Key:</b> <code>{html.escape(str(pubkey))}</code>",
+        f"📡 <b>Execution Engine:</b> {status_icon}",
+        f"🔑 <b>Wallet ID:</b> <code>{html.escape(str(pubkey))}</code>",
         f"💰 <b>SOL Balance:</b> <code>{sol_bal:.4f} SOL</code>",
         f"🎯 <b>Default Buy Size:</b> <code>{config.DEFAULT_TRADE_AMOUNT_SOL:.2f} SOL</code>",
         f"🛡️ <b>Default Exit Mode:</b> <code>{config.DEFAULT_EXIT_STRATEGY}</code>",
@@ -638,8 +641,8 @@ async def security_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• <b>Group Chat Security:</b> Unauthorized group participants cannot trigger trades or change settings.\n\n"
         "<b>2. PRIVATE KEY ISOLATION (ZERO-KNOWLEDGE):</b>\n"
         "• <b>Council Bot:</b> 0 private keys stored in code, logs, or disk.\n"
-        f"• <b>Hot Trading Wallet:</b> Isolated in Market Sniffer daemon ({hot_status})\n"
-        f"• <b>Public Address:</b> <code>{trading_wallet}</code>\n\n"
+        f"• <b>Execution Engine:</b> Standalone {html.escape(config.EXECUTION_MODE.upper())} mode ({hot_status})\n"
+        f"• <b>Treasury ID:</b> <code>{html.escape(str(trading_wallet))}</code>\n\n"
         "<b>3. ANTI-RUG & HONEYPOT DEFENSE:</b>\n"
         "• <b>Mint Authority Check:</b> Must be REVOKED before consensus buy.\n"
         "• <b>Freeze Authority Check:</b> Must be REVOKED (prevents honeypot locks).\n"
@@ -1480,7 +1483,7 @@ async def execute_council_session(
                             f"───────────────────────────────\n"
                             f"📌 <b>Target:</b> <i>{html.escape(target_display)}</i>\n"
                             f"🎭 <b>Mood:</b> <code>{council.current_mood.upper()}</code>\n"
-                            f"🐕 <b>Execution Bridge:</b> Market Sniffer\n"
+                            f"📡 <b>Execution Engine:</b> {html.escape(config.EXECUTION_MODE.upper())}\n"
                             f"───────────────────────────────\n"
                             f"<b>Phase 1: Multi-Agent Debate Commencing...</b>"
                         ),
@@ -2377,13 +2380,13 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             text = (
                 "💳 <b>COUNCIL TRADING WALLET</b>\n"
                 "───────────────────────────────\n"
-                "🔥 <b>Market Sniffer Trading Wallet:</b>\n"
+                "💳 <b>Council Treasury Wallet:</b>\n"
                 f"• <b>Status:</b> {status_icon}\n"
                 f"• <b>Address:</b> <code>{pubkey}</code>\n"
                 f"• <b>Balance:</b> <code>{sol_bal:.4f} SOL</code>\n"
                 f"• <b>Default Buy Size:</b> <code>{config.DEFAULT_TRADE_AMOUNT_SOL} SOL</code>\n"
                 "───────────────────────────────\n"
-                "🔒 <b>Security Note:</b> Chatters bot holds ZERO private keys. All transactions are securely routed through Market Sniffer daemon with strict safety limits."
+                "🔒 <b>Security Note:</b> Chatters Council stores ZERO private keys and enforces strict trade size, slippage, and one-way USDT vault guardrails."
             )
             markup = InlineKeyboardMarkup([
                 [InlineKeyboardButton("🔄 Refresh", callback_data="menu:wallet"), InlineKeyboardButton("🔙 Back to Menu", callback_data="menu:main")]
@@ -2409,7 +2412,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 "• <b>Execution Guard:</b> Only admins can run trades, <code>-exe</code>, <code>-dve</code>, or <code>-auto</code>.\n\n"
                 "<b>2. PRIVATE KEY ISOLATION:</b>\n"
                 "• <b>Council Bot:</b> 0 private keys stored anywhere.\n"
-                f"• <b>Trading Wallet:</b> Isolated in Market Sniffer daemon ({hot_status})\n"
+                f"• <b>Execution Engine:</b> {html.escape(config.EXECUTION_MODE.upper())} ({hot_status})\n"
                 f"• <b>Public Address:</b> <code>{trading_wallet}</code>\n\n"
                 "<b>3. ANTI-RUG & HONEYPOT FILTERS:</b>\n"
                 "• Mint & Freeze Authority MUST be REVOKED.\n"
@@ -3081,7 +3084,7 @@ def main():
         print(f"   • {a.name:12} (@{a.username})")
     print(f"🧠 LLM Engine Backend    : {'OpenRouter Unified Engine' if config.OPENROUTER_API_KEY else 'Simulated Testing Mode'}")
     print(f"📍 Target Group Chat ID : {config.GROUP_CHAT_ID or 'Auto-detect on first message'}")
-    print(f"🐕 MSniffer Dispatch Mode: {config.MSNIFFER_DISPATCH_MODE.upper()}")
+    print(f"📡 Execution Mode        : {config.EXECUTION_MODE.upper()}")
     print("=" * 65 + "\n")
 
     try:
